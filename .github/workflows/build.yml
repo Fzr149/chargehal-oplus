@@ -208,11 +208,11 @@ jobs:
           //! reports 0 A on usb/bbc current_now and quick_charge_type 1 while it really
           //! carries PD power. Only reads of those nodes are touched, only while a charger
           //! is online:
-          //!   below 9 V            -> plain charging, no fast indicator
-          //!   >= 9 V, < 2000 mA    -> fast charging (tier 1)
-          //!   >= 9 V, >= 2000 mA   -> VOOC (tier 3)
-          //! Current = max(cp_bus_current, usb current_now); the peak of the first 10 s of
-          //! the session decides, then it stays latched until unplug.
+          //!   below 9 V                              -> plain charging, no fast indicator
+          //!   >= 9 V, battery current < 2000 mA      -> untouched (plain fast charging)
+          //!   >= 9 V, battery current >= 2000 mA     -> VOOC
+          //! The battery current is bms/current_now; the peak of the first 10 s of the
+          //! session decides and stays latched until unplug.
           use std::{
               fs, io,
               path::Path,
@@ -221,17 +221,17 @@ jobs:
           };
           
           const ONLINE: &str = "/sys/class/power_supply/usb/online";
-          const VOLT: &str = "/sys/class/power_supply/usb/voltage_now";
-          const USB_I: &str = "/sys/class/power_supply/usb/current_now";
+          const VOLT_USB: &str = "/sys/class/power_supply/usb/voltage_now";
+          const VOLT_BBC: &str = "/sys/class/power_supply/bbc/voltage_now";
+          const BMS_I: &str = "/sys/class/power_supply/bms/current_now";
+          const STATUS: &str = "/sys/class/power_supply/bms/status";
           const CP: &str = "/sys/class/qcom-battery/cp_bus_current";
           const APDO: &str = "/sys/class/qcom-battery/apdo_max";
-          const STATUS: &str = "/sys/class/power_supply/bms/status";
           
           #[derive(Clone, Copy)]
           enum Mode {
               Real,
               Plain,
-              Fast,
               Vooc,
           }
           
@@ -257,8 +257,8 @@ jobs:
               fs::read_to_string(path).unwrap_or_default()
           }
           
-          /// (mode, latched peak mA, apdo W, usb mV)
-          fn decide() -> (Mode, i64, i64, i64) {
+          /// (mode, usb mV)
+          fn decide() -> (Mode, i64) {
               let mut st = ST.lock().unwrap_or_else(|e| e.into_inner());
               let now = Instant::now();
               if raw(ONLINE).unwrap_or(0) != 1 {
@@ -268,9 +268,18 @@ jobs:
                       low_since: None,
                       v_ok: false,
                   };
-                  return (Mode::Real, 0, 0, 0);
+                  return (Mode::Real, 0);
               }
-              let mv = raw(VOLT).unwrap_or(0);
+              let (a, b) = (raw(VOLT_USB).unwrap_or(0), raw(VOLT_BBC).unwrap_or(0));
+              let mv = match (a > 0, b > 0) {
+                  (true, true) => a.min(b),
+                  (true, false) => a,
+                  (false, true) => b,
+                  _ => 0,
+              };
+              if mv == 0 {
+                  return (Mode::Real, 0);
+              }
               if mv >= 9000 {
                   st.v_ok = true;
                   st.low_since = None;
@@ -283,12 +292,12 @@ jobs:
                   }
               }
               if !st.v_ok {
-                  return (Mode::Plain, 0, 0, mv);
+                  return (Mode::Plain, mv);
               }
-              let ma = raw(CP).unwrap_or(0).max(raw(USB_I).unwrap_or(0)).max(0);
+              let ma = (raw(BMS_I).unwrap_or(0) / 1000).max(0);
               if st.t0.is_none() {
                   if ma < 500 || txt(STATUS).trim() != "Charging" {
-                      return (Mode::Real, 0, 0, mv);
+                      return (Mode::Real, mv);
                   }
                   st.t0 = Some(now);
                   st.max_ma = 0;
@@ -298,9 +307,11 @@ jobs:
                       st.max_ma = st.max_ma.max(ma);
                   }
               }
-              let apdo = raw(APDO).unwrap_or(0);
-              let mode = if st.max_ma >= 2000 { Mode::Vooc } else { Mode::Fast };
-              (mode, st.max_ma, apdo, mv)
+              if st.max_ma >= 2000 {
+                  (Mode::Vooc, mv)
+              } else {
+                  (Mode::Real, mv)
+              }
           }
           
           fn shim(p: &Path) -> Option<String> {
@@ -309,16 +320,14 @@ jobs:
               if !cur && !s.ends_with("quick_charge_type") {
                   return None;
               }
-              let (mode, max_ma, apdo, mv) = decide();
+              let (mode, mv) = decide();
               let v = match (mode, cur) {
                   (Mode::Real, _) => return None,
                   (Mode::Plain, true) => raw(s).unwrap_or(0).clamp(0, 500),
                   (Mode::Plain, false) => 0,
-                  (Mode::Fast, true) => max_ma.min(1000),
-                  (Mode::Fast, false) => 1,
                   (Mode::Vooc, true) => {
-                      let cap = if mv >= 3000 { apdo * 1_000_000 / mv } else { 0 };
-                      max_ma.max(cap)
+                      let cap = if mv >= 3000 { raw(APDO).unwrap_or(0) * 1_000_000 / mv } else { 0 };
+                      raw(s).unwrap_or(0).max(raw(CP).unwrap_or(0)).max(cap)
                   }
                   (Mode::Vooc, false) => 3,
               };
