@@ -133,7 +133,7 @@ jobs:
           fn log_fast_charge_diag(info: &ChargerInfo) {
               static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
               fn node(path: &str) -> String {
-                  std::fs::read_to_string(path)
+                  ::std::fs::read_to_string(path)
                       .map(|v| v.trim().to_string())
                       .unwrap_or_else(|_| "-".to_string())
               }
@@ -179,49 +179,135 @@ jobs:
               print("adapter.rs patched")
           PYEOF
           python3 /tmp/apply_fix.py
-          cp src/adapter.rs /tmp/adapter.rs.base
-          cat > /tmp/apply_cp.py <<'PYEOF2'
-          import sys
-          p = "src/adapter.rs"
-          t = open(p).read()
-          if "boost_adapter_power" in t:
-              print("cp power already patched")
+          cp -r src /tmp/src.base
+          cat > /tmp/scan.py <<'PYEOF3'
+          import glob, re
+          out = []
+          files = sorted(glob.glob("src/**/*.rs", recursive=True))
+          out.append("## files")
+          for f in files:
+              out.append("%s %d lines" % (f, len(open(f).read().splitlines())))
+          pat = re.compile(r"current_now|quick_charge_type|apdo_max|cp_bus_current|battery_temp|adapter_power|fast_charge_type|charge_technology|cp_online")
+          out.append("## matches")
+          n = 0
+          for f in files:
+              for i, l in enumerate(open(f).read().splitlines(), 1):
+                  if pat.search(l) and n < 220:
+                      out.append("%s:%d: %s" % (f, i, l.strip()[:150]))
+                      n += 1
+          for f in files:
+              t = open(f).read()
+              m = re.search(r"(pub(\([a-z]+\))?\s+)?struct\s+ChargerInfo\s*\{.*?\n\}", t, re.S)
+              if m:
+                  out.append("## struct ChargerInfo (%s)" % f)
+                  out.append(m.group(0))
+              k = t.find("fn fast_charge_snapshot_from_info")
+              if k >= 0:
+                  j = t.find("{", k)
+                  d = 0
+                  e = j
+                  while e < len(t):
+                      if t[e] == "{": d += 1
+                      elif t[e] == "}":
+                          d -= 1
+                          if d == 0: break
+                      e += 1
+                  out.append("## fast_charge_snapshot_from_info (%s)" % f)
+                  out.append(t[k:e + 1])
+          open("/tmp/diag-src.txt", "w").write("\n".join(out) + "\n")
+          print("diag-src.txt: %d lines" % len(out))
+          PYEOF3
+          python3 /tmp/scan.py
+          cat > /tmp/apply_fsfix.py <<'PYEOF2'
+          import glob, re, sys
+          files = sorted(glob.glob("src/**/*.rs", recursive=True))
+          total = 0
+          edits = {}
+          for f in files:
+              if f.endswith("fsfix.rs"):
+                  continue
+              t = open(f).read()
+              t, k1 = re.subn(r"(?<![\w:])(?:std::)?fs::read_to_string\(", "crate::fsfix::read_to_string(", t)
+              t, k2 = re.subn(r"(?<![\w:])(?:std::)?fs::read\(", "crate::fsfix::read(", t)
+              if k1 + k2:
+                  edits[f] = t
+                  total += k1 + k2
+          roots = [f for f in files if re.search(r"^\s*(pub\s+)?mod\s+adapter\s*;", open(f).read(), re.M)]
+          if total == 0 or not roots:
+              print("FSFIX NOT APPLIED: read sites=%d roots=%s" % (total, roots))
               sys.exit(0)
-          anchor = "                    let fast_snapshot = Adapter::fast_charge_snapshot_from_info(&next_info);\n"
-          marker = "#[cfg(test)]\nmod tests {"
-          if t.count(anchor) != 1 or t.count(marker) != 1:
-              print("CP PATCH NOT APPLIED: anchors not found")
-              sys.exit(0)
-          fn = """/// Charge-pump fast charging reports 0 on usb/bbc current_now on this kernel, so the
-          /// adapter power derived from them is 0 and the classifier falls back to the normal
-          /// tier. The charge-pump bus current is the real input current.
-          fn boost_adapter_power(info: &mut ChargerInfo) {
-              fn num(path: &str) -> u64 {
-                  std::fs::read_to_string(path)
-                      .ok()
-                      .and_then(|v| v.trim().parse::<i64>().ok())
-                      .map(|v| v.max(0) as u64)
-                      .unwrap_or(0)
-              }
-              let ma = num("/sys/class/qcom-battery/cp_bus_current");
-              let mv = num("/sys/class/power_supply/usb/voltage_now");
-              if ma < 500 || mv < 3000 {
-                  return;
-              }
-              let w = (mv * ma / 1_000_000) as f64;
-              if w > info.adapter_power_w as f64 {
-                  info.adapter_power_w = w as _;
-              }
+          for f, t in edits.items():
+              open(f, "w").write(t)
+          for f in roots:
+              t = open(f).read()
+              t = re.sub(r"^(\s*)((?:pub\s+)?mod\s+adapter\s*;)", r"\1mod fsfix;\n\1\2", t, count=1, flags=re.M)
+              open(f, "w").write(t)
+          open("src/fsfix.rs", "w").write("""//! Compat shim between the Xiaomi charge-pump path and the OPlus classifier.
+          //! While the charge pump really carries PD power, usb/bbc current_now read 0 and
+          //! quick_charge_type reads 1 on this kernel, so the HAL classifies it as a plain
+          //! charger. Report the real bus current / turbo type for those reads only.
+          use std::{fs, io, path::Path};
+
+          fn raw(path: &str) -> Option<i64> {
+              fs::read_to_string(path).ok()?.trim().parse::<i64>().ok()
           }
 
-          """
-          t = t.replace(anchor, "                    let mut next_info = next_info;\n                    boost_adapter_power(&mut next_info);\n" + anchor)
-          t = t.replace(marker, fn + marker)
-          open(p, "w").write(t)
-          open("/tmp/cp_applied", "w").write("1")
-          print("adapter.rs cp power patched")
+          /// (cp bus current mA, usb voltage mV, adapter power W) while the charge pump
+          /// is carrying current over PD.
+          fn cp_active() -> Option<(i64, i64, i64)> {
+              let cp = raw("/sys/class/qcom-battery/cp_bus_current")?;
+              if cp < 500 {
+                  return None;
+              }
+              let ty = fs::read_to_string("/sys/class/qcom-battery/usb_real_type").unwrap_or_default();
+              if !ty.contains("PD") {
+                  return None;
+              }
+              let mv = raw("/sys/class/power_supply/usb/voltage_now").unwrap_or(0);
+              let apdo = raw("/sys/class/qcom-battery/apdo_max").unwrap_or(0);
+              let w = apdo.max(cp * mv / 1_000_000);
+              Some((cp, mv, w))
+          }
+
+          fn shim(p: &Path) -> Option<String> {
+              let s = p.to_str()?;
+              if s.ends_with("power_supply/usb/current_now") || s.ends_with("power_supply/bbc/current_now") {
+                  if raw(s).unwrap_or(0) > 0 {
+                      return None;
+                  }
+                  let (cp, mv, w) = cp_active()?;
+                  let cap = if mv >= 3000 { w * 1_000_000 / mv } else { 0 };
+                  return Some(format!("{}\\n", cp.max(cap)));
+              }
+              if s.ends_with("quick_charge_type") && raw(s).unwrap_or(0) < 3 {
+                  let (_, _, w) = cp_active()?;
+                  if w >= 20 {
+                      return Some("3\\n".to_string());
+                  }
+              }
+              None
+          }
+
+          #[allow(dead_code)]
+          pub fn read_to_string<P: AsRef<Path>>(p: P) -> io::Result<String> {
+              if let Some(v) = shim(p.as_ref()) {
+                  return Ok(v);
+              }
+              fs::read_to_string(p)
+          }
+
+          #[allow(dead_code)]
+          pub fn read<P: AsRef<Path>>(p: P) -> io::Result<Vec<u8>> {
+              if let Some(v) = shim(p.as_ref()) {
+                  return Ok(v.into_bytes());
+              }
+              fs::read(p)
+          }
+          """)
+          open("/tmp/fsfix_applied", "w").write(str(total))
+          print("fsfix applied: %d read sites, roots %s" % (total, roots))
           PYEOF2
-          python3 /tmp/apply_cp.py
+          python3 /tmp/apply_fsfix.py
           git diff --stat
 
       - name: Install ripgrep
@@ -255,24 +341,25 @@ jobs:
           SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
           export ANDROID_NDK_HOME="$SDK/ndk/29.0.14206865"
           if ./build.sh release 2>&1 | tee /tmp/build1.log; then
-            if [ -f /tmp/cp_applied ]; then
-              echo "cp-power patch: APPLIED" > /tmp/patch_status
+            if [ -f /tmp/fsfix_applied ]; then
+              echo "fsfix patch: APPLIED" > /tmp/patch_status
             else
-              echo "cp-power patch: NOT APPLIED (anchors not found)" > /tmp/patch_status
+              echo "fsfix patch: NOT APPLIED (no read sites found)" > /tmp/patch_status
             fi
           else
-            echo "::warning::build failed with cp-power patch, rebuilding without it"
-            grep -n -A14 '^error' /tmp/build1.log | head -80 > /tmp/cp-patch-error.txt || true
-            cp /tmp/adapter.rs.base src/adapter.rs
+            echo "::warning::build failed with fsfix patch, rebuilding without it"
+            grep -n -A14 '^error' /tmp/build1.log | head -80 > /tmp/patch-error.txt || true
+            rm -rf src && cp -r /tmp/src.base src
             ./build.sh release
-            echo "cp-power patch: SKIPPED (compile error, see cp-patch-error.txt)" > /tmp/patch_status
+            echo "fsfix patch: SKIPPED (compile error, see patch-error.txt)" > /tmp/patch_status
           fi
 
       - name: Add live test script
         run: |
           mkdir -p dist
           cp /tmp/patch_status dist/PATCH_STATUS.txt
-          [ -f /tmp/cp-patch-error.txt ] && cp /tmp/cp-patch-error.txt dist/ || true
+          [ -f /tmp/patch-error.txt ] && cp /tmp/patch-error.txt dist/ || true
+          cp /tmp/diag-src.txt dist/diag-src.txt
           cat dist/PATCH_STATUS.txt
           cat > dist/live.sh <<'LIVEEOF'
           #!/system/bin/sh
@@ -314,5 +401,6 @@ jobs:
             dist/charger-hal-service.xml
             dist/live.sh
             dist/PATCH_STATUS.txt
-            dist/cp-patch-error.txt
+            dist/diag-src.txt
+            dist/patch-error.txt
             
