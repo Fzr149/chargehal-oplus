@@ -180,44 +180,6 @@ jobs:
           PYEOF
           python3 /tmp/apply_fix.py
           cp -r src /tmp/src.base
-          cat > /tmp/scan.py <<'PYEOF3'
-          import glob, re
-          out = []
-          files = sorted(glob.glob("src/**/*.rs", recursive=True))
-          out.append("## files")
-          for f in files:
-              out.append("%s %d lines" % (f, len(open(f).read().splitlines())))
-          pat = re.compile(r"current_now|quick_charge_type|apdo_max|cp_bus_current|battery_temp|adapter_power|fast_charge_type|charge_technology|cp_online")
-          out.append("## matches")
-          n = 0
-          for f in files:
-              for i, l in enumerate(open(f).read().splitlines(), 1):
-                  if pat.search(l) and n < 220:
-                      out.append("%s:%d: %s" % (f, i, l.strip()[:150]))
-                      n += 1
-          for f in files:
-              t = open(f).read()
-              m = re.search(r"(pub(\([a-z]+\))?\s+)?struct\s+ChargerInfo\s*\{.*?\n\}", t, re.S)
-              if m:
-                  out.append("## struct ChargerInfo (%s)" % f)
-                  out.append(m.group(0))
-              k = t.find("fn fast_charge_snapshot_from_info")
-              if k >= 0:
-                  j = t.find("{", k)
-                  d = 0
-                  e = j
-                  while e < len(t):
-                      if t[e] == "{": d += 1
-                      elif t[e] == "}":
-                          d -= 1
-                          if d == 0: break
-                      e += 1
-                  out.append("## fast_charge_snapshot_from_info (%s)" % f)
-                  out.append(t[k:e + 1])
-          open("/tmp/diag-src.txt", "w").write("\n".join(out) + "\n")
-          print("diag-src.txt: %d lines" % len(out))
-          PYEOF3
-          python3 /tmp/scan.py
           cat > /tmp/apply_fsfix.py <<'PYEOF2'
           import glob, re, sys
           files = sorted(glob.glob("src/**/*.rs", recursive=True))
@@ -242,52 +204,127 @@ jobs:
               t = open(f).read()
               t = re.sub(r"^(\s*)((?:pub\s+)?mod\s+adapter\s*;)", r"\1mod fsfix;\n\1\2", t, count=1, flags=re.M)
               open(f, "w").write(t)
-          open("src/fsfix.rs", "w").write("""//! Compat shim between the Xiaomi charge-pump path and the OPlus classifier.
-          //! While the charge pump really carries PD power, usb/bbc current_now read 0 and
-          //! quick_charge_type reads 1 on this kernel, so the HAL classifies it as a plain
-          //! charger. Report the real bus current / turbo type for those reads only.
-          use std::{fs, io, path::Path};
-
+          open("src/fsfix.rs", "w").write("""//! Charge-pump compat shim for the OPlus classifier. On this kernel the pump
+          //! reports 0 A on usb/bbc current_now and quick_charge_type 1 while it really
+          //! carries PD power. Only reads of those nodes are touched, only while a charger
+          //! is online:
+          //!   below 9 V            -> plain charging, no fast indicator
+          //!   >= 9 V, < 2000 mA    -> fast charging (tier 1)
+          //!   >= 9 V, >= 2000 mA   -> VOOC (tier 3)
+          //! Current = max(cp_bus_current, usb current_now); the peak of the first 10 s of
+          //! the session decides, then it stays latched until unplug.
+          use std::{
+              fs, io,
+              path::Path,
+              sync::Mutex,
+              time::{Duration, Instant},
+          };
+          
+          const ONLINE: &str = "/sys/class/power_supply/usb/online";
+          const VOLT: &str = "/sys/class/power_supply/usb/voltage_now";
+          const USB_I: &str = "/sys/class/power_supply/usb/current_now";
+          const CP: &str = "/sys/class/qcom-battery/cp_bus_current";
+          const APDO: &str = "/sys/class/qcom-battery/apdo_max";
+          const STATUS: &str = "/sys/class/power_supply/bms/status";
+          
+          #[derive(Clone, Copy)]
+          enum Mode {
+              Real,
+              Plain,
+              Fast,
+              Vooc,
+          }
+          
+          struct St {
+              t0: Option<Instant>,
+              max_ma: i64,
+              low_since: Option<Instant>,
+              v_ok: bool,
+          }
+          
+          static ST: Mutex<St> = Mutex::new(St {
+              t0: None,
+              max_ma: 0,
+              low_since: None,
+              v_ok: false,
+          });
+          
           fn raw(path: &str) -> Option<i64> {
               fs::read_to_string(path).ok()?.trim().parse::<i64>().ok()
           }
-
-          /// (cp bus current mA, usb voltage mV, adapter power W) while the charge pump
-          /// is carrying current over PD.
-          fn cp_active() -> Option<(i64, i64, i64)> {
-              let cp = raw("/sys/class/qcom-battery/cp_bus_current")?;
-              if cp < 500 {
-                  return None;
-              }
-              let ty = fs::read_to_string("/sys/class/qcom-battery/usb_real_type").unwrap_or_default();
-              if !ty.contains("PD") {
-                  return None;
-              }
-              let mv = raw("/sys/class/power_supply/usb/voltage_now").unwrap_or(0);
-              let apdo = raw("/sys/class/qcom-battery/apdo_max").unwrap_or(0);
-              let w = apdo.max(cp * mv / 1_000_000);
-              Some((cp, mv, w))
+          
+          fn txt(path: &str) -> String {
+              fs::read_to_string(path).unwrap_or_default()
           }
-
+          
+          /// (mode, latched peak mA, apdo W, usb mV)
+          fn decide() -> (Mode, i64, i64, i64) {
+              let mut st = ST.lock().unwrap_or_else(|e| e.into_inner());
+              let now = Instant::now();
+              if raw(ONLINE).unwrap_or(0) != 1 {
+                  *st = St {
+                      t0: None,
+                      max_ma: 0,
+                      low_since: None,
+                      v_ok: false,
+                  };
+                  return (Mode::Real, 0, 0, 0);
+              }
+              let mv = raw(VOLT).unwrap_or(0);
+              if mv >= 9000 {
+                  st.v_ok = true;
+                  st.low_since = None;
+              } else {
+                  let since = *st.low_since.get_or_insert(now);
+                  if !st.v_ok || now.duration_since(since) >= Duration::from_secs(3) {
+                      st.v_ok = false;
+                      st.t0 = None;
+                      st.max_ma = 0;
+                  }
+              }
+              if !st.v_ok {
+                  return (Mode::Plain, 0, 0, mv);
+              }
+              let ma = raw(CP).unwrap_or(0).max(raw(USB_I).unwrap_or(0)).max(0);
+              if st.t0.is_none() {
+                  if ma < 500 || txt(STATUS).trim() != "Charging" {
+                      return (Mode::Real, 0, 0, mv);
+                  }
+                  st.t0 = Some(now);
+                  st.max_ma = 0;
+              }
+              if let Some(t0) = st.t0 {
+                  if now.duration_since(t0) < Duration::from_secs(10) {
+                      st.max_ma = st.max_ma.max(ma);
+                  }
+              }
+              let apdo = raw(APDO).unwrap_or(0);
+              let mode = if st.max_ma >= 2000 { Mode::Vooc } else { Mode::Fast };
+              (mode, st.max_ma, apdo, mv)
+          }
+          
           fn shim(p: &Path) -> Option<String> {
               let s = p.to_str()?;
-              if s.ends_with("power_supply/usb/current_now") || s.ends_with("power_supply/bbc/current_now") {
-                  if raw(s).unwrap_or(0) > 0 {
-                      return None;
-                  }
-                  let (cp, mv, w) = cp_active()?;
-                  let cap = if mv >= 3000 { w * 1_000_000 / mv } else { 0 };
-                  return Some(format!("{}\\n", cp.max(cap)));
+              let cur = s.ends_with("power_supply/usb/current_now") || s.ends_with("power_supply/bbc/current_now");
+              if !cur && !s.ends_with("quick_charge_type") {
+                  return None;
               }
-              if s.ends_with("quick_charge_type") && raw(s).unwrap_or(0) < 3 {
-                  let (_, _, w) = cp_active()?;
-                  if w >= 20 {
-                      return Some("3\\n".to_string());
+              let (mode, max_ma, apdo, mv) = decide();
+              let v = match (mode, cur) {
+                  (Mode::Real, _) => return None,
+                  (Mode::Plain, true) => raw(s).unwrap_or(0).clamp(0, 500),
+                  (Mode::Plain, false) => 0,
+                  (Mode::Fast, true) => max_ma.min(1000),
+                  (Mode::Fast, false) => 1,
+                  (Mode::Vooc, true) => {
+                      let cap = if mv >= 3000 { apdo * 1_000_000 / mv } else { 0 };
+                      max_ma.max(cap)
                   }
-              }
-              None
+                  (Mode::Vooc, false) => 3,
+              };
+              Some(format!("{}\\n", v))
           }
-
+          
           #[allow(dead_code)]
           pub fn read_to_string<P: AsRef<Path>>(p: P) -> io::Result<String> {
               if let Some(v) = shim(p.as_ref()) {
@@ -295,7 +332,7 @@ jobs:
               }
               fs::read_to_string(p)
           }
-
+          
           #[allow(dead_code)]
           pub fn read<P: AsRef<Path>>(p: P) -> io::Result<Vec<u8>> {
               if let Some(v) = shim(p.as_ref()) {
@@ -309,13 +346,6 @@ jobs:
           PYEOF2
           python3 /tmp/apply_fsfix.py
           git diff --stat
-
-      - name: Install ripgrep
-        run: sudo apt-get update && sudo apt-get install --yes ripgrep
-
-      - name: Static validation (informational)
-        continue-on-error: true
-        run: ./tools/validate-static.sh
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -353,43 +383,9 @@ jobs:
             ./build.sh release
             echo "fsfix patch: SKIPPED (compile error, see patch-error.txt)" > /tmp/patch_status
           fi
-
-      - name: Add live test script
-        run: |
-          mkdir -p dist
           cp /tmp/patch_status dist/PATCH_STATUS.txt
           [ -f /tmp/patch-error.txt ] && cp /tmp/patch-error.txt dist/ || true
-          cp /tmp/diag-src.txt dist/diag-src.txt
           cat dist/PATCH_STATUS.txt
-          cat > dist/live.sh <<'LIVEEOF'
-          #!/system/bin/sh
-          # No ROM repack. Push the binary to /data/local/tmp, then:
-          #   su -c "sh live.sh on|off|log"
-          A="$1"
-          B=vendor.oplus.hardware.charger-V11-service
-          S=/data/local/tmp/$B
-          D=/odm/bin/hw/$B
-          N=""
-          for f in /odm/etc/init/*.rc /vendor/etc/init/*.rc; do
-            N=$(sed -n "s/^service \([^ ]*\) .*$B.*/\1/p" "$f" 2>/dev/null | head -n1)
-            [ -n "$N" ] && break
-          done
-          [ -n "$N" ] || { echo "service name not found"; exit 1; }
-          case "$A" in
-            on)
-              [ -f "$S" ] || { echo "push $B to /data/local/tmp first"; exit 1; }
-              set -- $(ls -Z "$D"); C="$1"
-              chmod 755 "$S"; chcon "$C" "$S" || exit 1
-              stop "$N"; umount "$D" 2>/dev/null
-              mount --bind "$S" "$D" || { start "$N"; exit 1; }
-              start "$N"; sleep 2; echo "$N: $(getprop init.svc.$N)" ;;
-            off)
-              stop "$N"; umount "$D"; start "$N"; echo "$N: $(getprop init.svc.$N)" ;;
-            log)
-              logcat -d | grep -E "fc-diag|charging backend" | tail -n 40 ;;
-            *) echo "usage: sh live.sh on|off|log" ;;
-          esac
-          LIVEEOF
 
       - name: Upload build
         uses: actions/upload-artifact@v4
@@ -399,8 +395,6 @@ jobs:
             dist/vendor.oplus.hardware.charger-V11-service
             dist/charger-hal-service.rc
             dist/charger-hal-service.xml
-            dist/live.sh
             dist/PATCH_STATUS.txt
-            dist/diag-src.txt
             dist/patch-error.txt
             
