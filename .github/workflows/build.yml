@@ -1,0 +1,199 @@
+name: Build patched charger HAL
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Apply fix
+        run: |
+          cat > /tmp/apply_fix.py <<'PYEOF'
+          import re, sys
+
+          def die(msg):
+              print("PATCH FAILED: " + msg)
+              sys.exit(1)
+
+          # ---- sysfs.rs: charge control no longer stomps thermal nodes ----
+          p = "src/backend/sysfs.rs"
+          s = open(p).read()
+          if "HELD_CONTROL" in s:
+              print("sysfs.rs already patched")
+          else:
+              a = s.find("/// Restrict or release charging.")
+              f = s.find("pub fn apply_charge_control_limit")
+              if a < 0 or f < 0 or a > f:
+                  die("apply_charge_control_limit anchor not found")
+              e = s.find("\n}\n", f)
+              if e < 0:
+                  die("end of apply_charge_control_limit not found")
+              e += 3
+              new = '''/// Node values captured before this process first restricted charging.
+          ///
+          /// A release restores them instead of writing a blind `0`: the same nodes carry
+          /// the thermal level that the user or a thermal daemon sets, and a blind `0`
+          /// wipes it every time the framework re-sends its charge-limit state.
+          struct HeldControl {
+              limit: String,
+              night: String,
+          }
+
+          static HELD_CONTROL: std::sync::Mutex<Option<HeldControl>> = std::sync::Mutex::new(None);
+
+          /// Restrict or release charging.
+          ///
+          /// Writes the standard `charge_control_limit` node (`max - 1`, or the fallback
+          /// when `charge_control_limit_max` is missing). The node is a current limit:
+          /// `max - 1` holds the pack back while the charger stays online and the battery
+          /// keeps reporting `Charging`.
+          ///
+          /// Releasing puts back what the nodes held before the first restriction. When
+          /// this process never restricted anything, the nodes are left alone, except for
+          /// a restriction a previous instance left behind.
+          ///
+          /// The vendor `input_suspend` node is deliberately not written. Suspending the
+          /// input takes the charger offline, and the framework closes bypass charging as
+          /// soon as it stops seeing a charger, which is the failure this control exists
+          /// to avoid. Cool-mode nodes are left alone: their value domain is unconfirmed,
+          /// and writing them would drive two controls for one request.
+          pub fn apply_charge_control_limit(restrict: bool) {
+              let mut held = HELD_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+              let restricted_value =
+                  restricted_charge_control_value(read_int_any(CHARGE_CONTROL_LIMIT_MAX_PATHS));
+              if restrict {
+                  if held.is_none() {
+                      let limit = read_string_any(CHARGE_CONTROL_LIMIT_PATHS);
+                      let night = read_string_any(&[NIGHT_CHARGING]);
+                      *held = Some(HeldControl {
+                          limit: if limit == restricted_value {
+                              String::new()
+                          } else {
+                              limit
+                          },
+                          night: if night == "1" { String::new() } else { night },
+                      });
+                  }
+                  write_string_any(CHARGE_CONTROL_LIMIT_PATHS, &restricted_value);
+                  // The vendor no-charge gate is the stronger of the two controls: with it
+                  // set the pack current falls to zero while the charger stays online. The
+                  // current limit alone still leaves the pack charging at its lowest step,
+                  // which is still several watts on the test device. Devices without the
+                  // node keep the limit as their only lever.
+                  write_string_any(&[NIGHT_CHARGING], "1");
+                  return;
+              }
+              let Some(prev) = held.take() else {
+                  if read_string_any(CHARGE_CONTROL_LIMIT_PATHS) == restricted_value {
+                      write_string_any(CHARGE_CONTROL_LIMIT_PATHS, CHARGE_CONTROL_LIMIT_RELEASED);
+                  }
+                  if read_string_any(&[NIGHT_CHARGING]) == "1" {
+                      write_string_any(&[NIGHT_CHARGING], "0");
+                  }
+                  return;
+              };
+              let limit = if prev.limit.is_empty() {
+                  CHARGE_CONTROL_LIMIT_RELEASED
+              } else {
+                  prev.limit.as_str()
+              };
+              write_string_any(CHARGE_CONTROL_LIMIT_PATHS, limit);
+              let night = if prev.night.is_empty() {
+                  "0"
+              } else {
+                  prev.night.as_str()
+              };
+              write_string_any(&[NIGHT_CHARGING], night);
+          }
+          '''
+              s = s[:a] + new + s[e:]
+              open(p, "w").write(s)
+              print("sysfs.rs patched")
+
+          # ---- adapter.rs: fast-charge diagnostic log ----
+          p = "src/adapter.rs"
+          t = open(p).read()
+          if "log_fast_charge_diag" in t:
+              print("adapter.rs already patched")
+          else:
+              anchor = "                    let fast_snapshot = Adapter::fast_charge_snapshot_from_info(&next_info);\n"
+              marker = "#[cfg(test)]\nmod tests {"
+              if t.count(anchor) != 1 or t.count(marker) != 1:
+                  die("adapter.rs anchors not found")
+              fn = '''/// Logs the inputs of the fast-charge classifier whenever they change, so a
+          /// missing indicator can be traced to the node that changed.
+          fn log_fast_charge_diag(info: &ChargerInfo) {
+              static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+              let line = format!(
+                  "fast={} tech={} qct={:?} fcm={} pd={} cp={} type={:?} dp={} pw={}W temp={}",
+                  info.fast_charge_type,
+                  info.charge_technology,
+                  info.quick_charge_type,
+                  info.fastchg_mode,
+                  info.pd_verified,
+                  info.cp_online,
+                  info.usb_real_type,
+                  info.pc_port_online,
+                  info.adapter_power_w,
+                  info.battery_temp,
+              );
+              let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+              if *last != line {
+                  tracing::info!("fc-diag: {line}");
+                  *last = line;
+              }
+          }
+
+          '''
+              t = t.replace(anchor, anchor + "                    log_fast_charge_diag(&next_info);\n")
+              t = t.replace(marker, fn + marker)
+              open(p, "w").write(t)
+              print("adapter.rs patched")
+          PYEOF
+          python3 /tmp/apply_fix.py
+          git diff --stat
+
+      - name: Install ripgrep
+        run: sudo apt-get update && sudo apt-get install --yes ripgrep
+
+      - name: Static validation (informational)
+        continue-on-error: true
+        run: ./tools/validate-static.sh
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install Android NDK r29
+        run: |
+          set -eu
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          TOOLS_BIN="$(find "$SDK/cmdline-tools" -maxdepth 3 -type f -name sdkmanager -print -quit | xargs -r dirname)"
+          [ -n "$TOOLS_BIN" ] || { echo "sdkmanager not found" >&2; exit 1; }
+          PATH="$TOOLS_BIN:$PATH"
+          export PATH
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager --install "ndk;29.0.14206865"
+
+      - name: Build Android ARM64 release
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          export ANDROID_NDK_HOME="$SDK/ndk/29.0.14206865"
+          ./build.sh release
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: charger-hal-fixed
+          path: |
+            dist/vendor.oplus.hardware.charger-V11-service
+            dist/charger-hal-service.rc
+            dist/charger-hal-service.xml
