@@ -179,6 +179,49 @@ jobs:
               print("adapter.rs patched")
           PYEOF
           python3 /tmp/apply_fix.py
+          cp src/adapter.rs /tmp/adapter.rs.base
+          cat > /tmp/apply_cp.py <<'PYEOF2'
+          import sys
+          p = "src/adapter.rs"
+          t = open(p).read()
+          if "boost_adapter_power" in t:
+              print("cp power already patched")
+              sys.exit(0)
+          anchor = "                    let fast_snapshot = Adapter::fast_charge_snapshot_from_info(&next_info);\n"
+          marker = "#[cfg(test)]\nmod tests {"
+          if t.count(anchor) != 1 or t.count(marker) != 1:
+              print("CP PATCH NOT APPLIED: anchors not found")
+              sys.exit(0)
+          fn = """/// Charge-pump fast charging reports 0 on usb/bbc current_now on this kernel, so the
+          /// adapter power derived from them is 0 and the classifier falls back to the normal
+          /// tier. The charge-pump bus current is the real input current.
+          fn boost_adapter_power(info: &mut ChargerInfo) {
+              fn num(path: &str) -> u64 {
+                  std::fs::read_to_string(path)
+                      .ok()
+                      .and_then(|v| v.trim().parse::<i64>().ok())
+                      .map(|v| v.max(0) as u64)
+                      .unwrap_or(0)
+              }
+              let ma = num("/sys/class/qcom-battery/cp_bus_current");
+              let mv = num("/sys/class/power_supply/usb/voltage_now");
+              if ma < 500 || mv < 3000 {
+                  return;
+              }
+              let w = (mv * ma / 1_000_000) as f64;
+              if w > info.adapter_power_w as f64 {
+                  info.adapter_power_w = w as _;
+              }
+          }
+
+          """
+          t = t.replace(anchor, "                    let mut next_info = next_info;\n                    boost_adapter_power(&mut next_info);\n" + anchor)
+          t = t.replace(marker, fn + marker)
+          open(p, "w").write(t)
+          open("/tmp/cp_applied", "w").write("1")
+          print("adapter.rs cp power patched")
+          PYEOF2
+          python3 /tmp/apply_cp.py
           git diff --stat
 
       - name: Install ripgrep
@@ -211,11 +254,26 @@ jobs:
         run: |
           SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
           export ANDROID_NDK_HOME="$SDK/ndk/29.0.14206865"
-          ./build.sh release
+          if ./build.sh release 2>&1 | tee /tmp/build1.log; then
+            if [ -f /tmp/cp_applied ]; then
+              echo "cp-power patch: APPLIED" > /tmp/patch_status
+            else
+              echo "cp-power patch: NOT APPLIED (anchors not found)" > /tmp/patch_status
+            fi
+          else
+            echo "::warning::build failed with cp-power patch, rebuilding without it"
+            grep -n -A14 '^error' /tmp/build1.log | head -80 > /tmp/cp-patch-error.txt || true
+            cp /tmp/adapter.rs.base src/adapter.rs
+            ./build.sh release
+            echo "cp-power patch: SKIPPED (compile error, see cp-patch-error.txt)" > /tmp/patch_status
+          fi
 
       - name: Add live test script
         run: |
           mkdir -p dist
+          cp /tmp/patch_status dist/PATCH_STATUS.txt
+          [ -f /tmp/cp-patch-error.txt ] && cp /tmp/cp-patch-error.txt dist/ || true
+          cat dist/PATCH_STATUS.txt
           cat > dist/live.sh <<'LIVEEOF'
           #!/system/bin/sh
           # No ROM repack. Push the binary to /data/local/tmp, then:
@@ -255,4 +313,6 @@ jobs:
             dist/charger-hal-service.rc
             dist/charger-hal-service.xml
             dist/live.sh
+            dist/PATCH_STATUS.txt
+            dist/cp-patch-error.txt
             
