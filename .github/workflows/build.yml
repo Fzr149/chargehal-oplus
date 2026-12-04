@@ -127,11 +127,17 @@ jobs:
               marker = "#[cfg(test)]\nmod tests {"
               if t.count(anchor) != 1 or t.count(marker) != 1:
                   die("adapter.rs anchors not found")
-              fn = '''/// Logs the inputs of the fast-charge classifier whenever they change, so a
-          /// missing indicator can be traced to the node that changed.
+              fn = '''/// Logs the inputs of the fast-charge classifier plus the raw kernel nodes
+          /// whenever anything changes, so a missing indicator (spoofed temp) can be
+          /// traced to the exact input that flipped.
           fn log_fast_charge_diag(info: &ChargerInfo) {
               static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-              let line = format!(
+              fn node(path: &str) -> String {
+                  std::fs::read_to_string(path)
+                      .map(|v| v.trim().to_string())
+                      .unwrap_or_else(|_| "-".to_string())
+              }
+              let base = format!(
                   "fast={} tech={} qct={:?} fcm={} pd={} cp={} type={:?} dp={} pw={}W temp={}",
                   info.fast_charge_type,
                   info.charge_technology,
@@ -144,6 +150,21 @@ jobs:
                   info.adapter_power_w,
                   info.battery_temp,
               );
+              let raw = [
+                  "/sys/class/power_supply/bms/temp",
+                  "/sys/class/qcom-battery/thermal_level",
+                  "/sys/class/qcom-battery/charge_control_limit",
+                  "/sys/class/qcom-battery/night_charging",
+                  "/sys/class/qcom-battery/quick_charge_type",
+                  "/sys/class/qcom-battery/fastchg_mode",
+                  "/sys/class/qcom-battery/pd_verifed",
+                  "/sys/class/qcom-battery/real_type",
+              ]
+              .iter()
+              .map(|&p| format!("{}={}", p.rsplit('/').next().unwrap_or(p), node(p)))
+              .collect::<Vec<_>>()
+              .join(" ");
+              let line = format!("{base} | {raw}");
               let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
               if *last != line {
                   tracing::info!("fc-diag: {line}");
@@ -172,6 +193,9 @@ jobs:
         with:
           targets: aarch64-linux-android
 
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
       - name: Install Android NDK r29
         run: |
           set -eu
@@ -189,6 +213,39 @@ jobs:
           export ANDROID_NDK_HOME="$SDK/ndk/29.0.14206865"
           ./build.sh release
 
+      - name: Add live test script
+        run: |
+          mkdir -p dist
+          cat > dist/live.sh <<'LIVEEOF'
+          #!/system/bin/sh
+          # No ROM repack. Push the binary to /data/local/tmp, then:
+          #   su -c "sh live.sh on|off|log"
+          A="$1"
+          B=vendor.oplus.hardware.charger-V11-service
+          S=/data/local/tmp/$B
+          D=/odm/bin/hw/$B
+          N=""
+          for f in /odm/etc/init/*.rc /vendor/etc/init/*.rc; do
+            N=$(sed -n "s/^service \([^ ]*\) .*$B.*/\1/p" "$f" 2>/dev/null | head -n1)
+            [ -n "$N" ] && break
+          done
+          [ -n "$N" ] || { echo "service name not found"; exit 1; }
+          case "$A" in
+            on)
+              [ -f "$S" ] || { echo "push $B to /data/local/tmp first"; exit 1; }
+              set -- $(ls -Z "$D"); C="$1"
+              chmod 755 "$S"; chcon "$C" "$S" || exit 1
+              stop "$N"; umount "$D" 2>/dev/null
+              mount --bind "$S" "$D" || { start "$N"; exit 1; }
+              start "$N"; sleep 2; echo "$N: $(getprop init.svc.$N)" ;;
+            off)
+              stop "$N"; umount "$D"; start "$N"; echo "$N: $(getprop init.svc.$N)" ;;
+            log)
+              logcat -d | grep -E "fc-diag|charging backend" | tail -n 40 ;;
+            *) echo "usage: sh live.sh on|off|log" ;;
+          esac
+          LIVEEOF
+
       - name: Upload build
         uses: actions/upload-artifact@v4
         with:
@@ -197,3 +254,5 @@ jobs:
             dist/vendor.oplus.hardware.charger-V11-service
             dist/charger-hal-service.rc
             dist/charger-hal-service.xml
+            dist/live.sh
+            
