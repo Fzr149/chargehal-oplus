@@ -116,67 +116,6 @@ jobs:
               s = s[:a] + new + s[e:]
               open(p, "w").write(s)
               print("sysfs.rs patched")
-
-          # ---- adapter.rs: fast-charge diagnostic log ----
-          p = "src/adapter.rs"
-          t = open(p).read()
-          if "log_fast_charge_diag" in t:
-              print("adapter.rs already patched")
-          else:
-              anchor = "                    let fast_snapshot = Adapter::fast_charge_snapshot_from_info(&next_info);\n"
-              marker = "#[cfg(test)]\nmod tests {"
-              if t.count(anchor) != 1 or t.count(marker) != 1:
-                  die("adapter.rs anchors not found")
-              fn = '''/// Logs the inputs of the fast-charge classifier plus the raw kernel nodes
-          /// whenever anything changes, so a missing indicator (spoofed temp) can be
-          /// traced to the exact input that flipped.
-          fn log_fast_charge_diag(info: &ChargerInfo) {
-              static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-              fn node(path: &str) -> String {
-                  ::std::fs::read_to_string(path)
-                      .map(|v| v.trim().to_string())
-                      .unwrap_or_else(|_| "-".to_string())
-              }
-              let base = format!(
-                  "fast={} tech={} qct={:?} fcm={} pd={} cp={} type={:?} dp={} pw={}W temp={}",
-                  info.fast_charge_type,
-                  info.charge_technology,
-                  info.quick_charge_type,
-                  info.fastchg_mode,
-                  info.pd_verified,
-                  info.cp_online,
-                  info.usb_real_type,
-                  info.pc_port_online,
-                  info.adapter_power_w,
-                  info.battery_temp,
-              );
-              let raw = [
-                  "/sys/class/power_supply/bms/temp",
-                  "/sys/class/qcom-battery/thermal_level",
-                  "/sys/class/qcom-battery/charge_control_limit",
-                  "/sys/class/qcom-battery/night_charging",
-                  "/sys/class/qcom-battery/quick_charge_type",
-                  "/sys/class/qcom-battery/fastchg_mode",
-                  "/sys/class/qcom-battery/pd_verifed",
-                  "/sys/class/qcom-battery/real_type",
-              ]
-              .iter()
-              .map(|&p| format!("{}={}", p.rsplit('/').next().unwrap_or(p), node(p)))
-              .collect::<Vec<_>>()
-              .join(" ");
-              let line = format!("{base} | {raw}");
-              let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-              if *last != line {
-                  tracing::info!("fc-diag: {line}");
-                  *last = line;
-              }
-          }
-
-          '''
-              t = t.replace(anchor, anchor + "                    log_fast_charge_diag(&next_info);\n")
-              t = t.replace(marker, fn + marker)
-              open(p, "w").write(t)
-              print("adapter.rs patched")
           PYEOF
           python3 /tmp/apply_fix.py
           cp -r src /tmp/src.base
@@ -420,41 +359,6 @@ jobs:
           PYEOF5
           python3 /tmp/tweak.py
 
-      - name: Dump classifier source (log only)
-        run: |
-          cat > /tmp/dump.py <<'PYEOF4'
-          import glob, re
-          pat = re.compile(r'^\s*(pub(\([a-z]+\))?\s+)?fn\s+(\w*(fast|tech|classif|quick|snapshot|vooc|icon|decimal|pps|hyper|speed)\w*)', re.I)
-          out = []
-          for f in sorted(glob.glob("src/**/*.rs", recursive=True)):
-              if f.endswith("fsfix.rs"):
-                  continue
-              L = open(f).read().split("\n")
-              i = 0
-              while i < len(L):
-                  if "#[cfg(test)]" in L[i]:
-                      break
-                  if pat.match(L[i]) and "diag" not in L[i]:
-                      depth, j, started = 0, i, False
-                      while j < len(L):
-                          depth += L[j].count("{") - L[j].count("}")
-                          started = started or "{" in L[j]
-                          j += 1
-                          if started and depth <= 0:
-                              break
-                      if j - i <= 120:
-                          out.append("// %s:%d" % (f, i + 1))
-                          out += L[i:j]
-                      i = j
-                  else:
-                      i += 1
-          print("\n".join(out[:900]))
-          PYEOF4
-          echo "::group::classifier source"
-          python3 /tmp/dump.py || true
-          grep -rn "charge_technology\|fast_charge_type" src --include=*.rs | grep -v fsfix | head -60 || true
-          echo "::endgroup::"
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -480,11 +384,11 @@ jobs:
           SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
           export ANDROID_NDK_HOME="$SDK/ndk/29.0.14206865"
           build() { ./build.sh release 2>&1 | tee "$1"; }
-          errs() { { echo "== $1 =="; grep -n -A14 '^error' "$2" | head -60; } >> /tmp/patch-error.txt || true; }
+          errs() { echo "::group::$1 compile errors"; grep -n -A14 '^error' "$2" | head -60 || true; echo "::endgroup::"; }
           ok=0
           if [ -f /tmp/tweaks_applied ]; then
             if build /tmp/b1.log; then
-              ok=1; echo "fsfix patch: APPLIED; tweaks: $(cat /tmp/tweaks)" > /tmp/patch_status
+              ok=1; echo "fsfix: applied, tweaks: $(cat /tmp/tweaks)" > /tmp/status
             else
               echo "::warning::tweaks failed to compile, rebuilding without them"
               errs tweaks /tmp/b1.log; rm -rf src && cp -r /tmp/src.fsfix src
@@ -492,27 +396,31 @@ jobs:
           fi
           if [ $ok -eq 0 ] && [ -f /tmp/fsfix_applied ]; then
             if build /tmp/b2.log; then
-              ok=1; echo "fsfix patch: APPLIED; tweaks: none (see patch-error.txt if any)" > /tmp/patch_status
+              ok=1; echo "fsfix: applied, tweaks: none" > /tmp/status
             else
-              echo "::warning::build failed with fsfix patch, rebuilding without it"
+              echo "::warning::build failed with fsfix, rebuilding without it"
               errs fsfix /tmp/b2.log; rm -rf src && cp -r /tmp/src.base src
             fi
           fi
           if [ $ok -eq 0 ]; then
             build /tmp/b3.log
-            echo "fsfix patch: SKIPPED (see patch-error.txt)" > /tmp/patch_status
+            echo "fsfix: SKIPPED, base fix only" > /tmp/status
           fi
-          cp /tmp/patch_status dist/PATCH_STATUS.txt
-          [ -f /tmp/patch-error.txt ] && cp /tmp/patch-error.txt dist/ || true
-          cat dist/PATCH_STATUS.txt
+          cat /tmp/status | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Stage ROM layout
+        run: |
+          mkdir -p out/odm/bin/hw out/odm/etc/init out/odm/etc/vintf
+          cp dist/vendor.oplus.hardware.charger-V11-service out/odm/bin/hw/
+          cp dist/charger-hal-service.rc out/odm/etc/init/
+          cp dist/charger-hal-service.xml out/odm/etc/vintf/
+          # init rc must point at the odm binary
+          sed -i -E 's#/(vendor|system|system_ext|product)/bin/hw/#/odm/bin/hw/#g' out/odm/etc/init/charger-hal-service.rc
+          grep -n "service\|/bin/hw" out/odm/etc/init/charger-hal-service.rc || true
+          find out -type f
 
       - name: Upload build
         uses: actions/upload-artifact@v4
         with:
           name: charger-hal-fixed
-          path: |
-            dist/vendor.oplus.hardware.charger-V11-service
-            dist/charger-hal-service.rc
-            dist/charger-hal-service.xml
-            dist/PATCH_STATUS.txt
-            dist/patch-error.txt
+          path: out
