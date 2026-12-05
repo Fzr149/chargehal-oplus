@@ -1,0 +1,674 @@
+name: Build patched charger HAL
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Apply fix
+        run: |
+          cat > /tmp/apply_fix.py <<'PYEOF'
+          import re, sys
+
+          def die(msg):
+              print("PATCH FAILED: " + msg)
+              sys.exit(1)
+
+          # ---- sysfs.rs: charge control no longer stomps thermal nodes ----
+          p = "src/backend/sysfs.rs"
+          s = open(p).read()
+          if "HELD_CONTROL" in s:
+              print("sysfs.rs already patched")
+          else:
+              a = s.find("/// Restrict or release charging.")
+              f = s.find("pub fn apply_charge_control_limit")
+              if a < 0 or f < 0 or a > f:
+                  die("apply_charge_control_limit anchor not found")
+              e = s.find("\n}\n", f)
+              if e < 0:
+                  die("end of apply_charge_control_limit not found")
+              e += 3
+              new = '''/// Node values captured before this process first restricted charging.
+          ///
+          /// A release restores them instead of writing a blind `0`: the same nodes carry
+          /// the thermal level that the user or a thermal daemon sets, and a blind `0`
+          /// wipes it every time the framework re-sends its charge-limit state.
+          struct HeldControl {
+              limit: String,
+              night: String,
+          }
+
+          static HELD_CONTROL: std::sync::Mutex<Option<HeldControl>> = std::sync::Mutex::new(None);
+
+          /// Restrict or release charging.
+          ///
+          /// Writes the standard `charge_control_limit` node (`max - 1`, or the fallback
+          /// when `charge_control_limit_max` is missing). The node is a current limit:
+          /// `max - 1` holds the pack back while the charger stays online and the battery
+          /// keeps reporting `Charging`.
+          ///
+          /// Releasing puts back what the nodes held before the first restriction. When
+          /// this process never restricted anything, the nodes are left alone, except for
+          /// a restriction a previous instance left behind.
+          ///
+          /// The vendor `input_suspend` node is deliberately not written. Suspending the
+          /// input takes the charger offline, and the framework closes bypass charging as
+          /// soon as it stops seeing a charger, which is the failure this control exists
+          /// to avoid. Cool-mode nodes are left alone: their value domain is unconfirmed,
+          /// and writing them would drive two controls for one request.
+          pub fn apply_charge_control_limit(restrict: bool) {
+              let mut held = HELD_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+              let restricted_value =
+                  restricted_charge_control_value(read_int_any(CHARGE_CONTROL_LIMIT_MAX_PATHS));
+              if restrict {
+                  if held.is_none() {
+                      let limit = read_string_any(CHARGE_CONTROL_LIMIT_PATHS);
+                      let night = read_string_any(&[NIGHT_CHARGING]);
+                      *held = Some(HeldControl {
+                          limit: if limit == restricted_value {
+                              String::new()
+                          } else {
+                              limit
+                          },
+                          night: if night == "1" { String::new() } else { night },
+                      });
+                  }
+                  write_string_any(CHARGE_CONTROL_LIMIT_PATHS, &restricted_value);
+                  // The vendor no-charge gate is the stronger of the two controls: with it
+                  // set the pack current falls to zero while the charger stays online. The
+                  // current limit alone still leaves the pack charging at its lowest step,
+                  // which is still several watts on the test device. Devices without the
+                  // node keep the limit as their only lever.
+                  write_string_any(&[NIGHT_CHARGING], "1");
+                  return;
+              }
+              let Some(prev) = held.take() else {
+                  if read_string_any(CHARGE_CONTROL_LIMIT_PATHS) == restricted_value {
+                      write_string_any(CHARGE_CONTROL_LIMIT_PATHS, CHARGE_CONTROL_LIMIT_RELEASED);
+                  }
+                  if read_string_any(&[NIGHT_CHARGING]) == "1" {
+                      write_string_any(&[NIGHT_CHARGING], "0");
+                  }
+                  return;
+              };
+              let limit = if prev.limit.is_empty() {
+                  CHARGE_CONTROL_LIMIT_RELEASED
+              } else {
+                  prev.limit.as_str()
+              };
+              write_string_any(CHARGE_CONTROL_LIMIT_PATHS, limit);
+              let night = if prev.night.is_empty() {
+                  "0"
+              } else {
+                  prev.night.as_str()
+              };
+              write_string_any(&[NIGHT_CHARGING], night);
+          }
+          '''
+              s = s[:a] + new + s[e:]
+              open(p, "w").write(s)
+              print("sysfs.rs patched")
+
+          # ---- adapter.rs: fast-charge diagnostic log ----
+          p = "src/adapter.rs"
+          t = open(p).read()
+          if "log_fast_charge_diag" in t:
+              print("adapter.rs already patched")
+          else:
+              anchor = "                    let fast_snapshot = Adapter::fast_charge_snapshot_from_info(&next_info);\n"
+              marker = "#[cfg(test)]\nmod tests {"
+              if t.count(anchor) != 1 or t.count(marker) != 1:
+                  die("adapter.rs anchors not found")
+              fn = '''/// Logs the inputs of the fast-charge classifier plus the raw kernel nodes
+          /// whenever anything changes, so a missing indicator (spoofed temp) can be
+          /// traced to the exact input that flipped.
+          fn log_fast_charge_diag(info: &ChargerInfo) {
+              static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+              fn node(path: &str) -> String {
+                  ::std::fs::read_to_string(path)
+                      .map(|v| v.trim().to_string())
+                      .unwrap_or_else(|_| "-".to_string())
+              }
+              let base = format!(
+                  "fast={} tech={} qct={:?} fcm={} pd={} cp={} type={:?} dp={} pw={}W temp={}",
+                  info.fast_charge_type,
+                  info.charge_technology,
+                  info.quick_charge_type,
+                  info.fastchg_mode,
+                  info.pd_verified,
+                  info.cp_online,
+                  info.usb_real_type,
+                  info.pc_port_online,
+                  info.adapter_power_w,
+                  info.battery_temp,
+              );
+              let raw = [
+                  "/sys/class/power_supply/bms/temp",
+                  "/sys/class/qcom-battery/thermal_level",
+                  "/sys/class/qcom-battery/charge_control_limit",
+                  "/sys/class/qcom-battery/night_charging",
+                  "/sys/class/qcom-battery/quick_charge_type",
+                  "/sys/class/qcom-battery/fastchg_mode",
+                  "/sys/class/qcom-battery/pd_verifed",
+                  "/sys/class/qcom-battery/real_type",
+              ]
+              .iter()
+              .map(|&p| format!("{}={}", p.rsplit('/').next().unwrap_or(p), node(p)))
+              .collect::<Vec<_>>()
+              .join(" ");
+              let line = format!("{base} | {raw}");
+              let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+              if *last != line {
+                  tracing::info!("fc-diag: {line}");
+                  *last = line;
+              }
+          }
+
+          '''
+              t = t.replace(anchor, anchor + "                    log_fast_charge_diag(&next_info);\n")
+              t = t.replace(marker, fn + marker)
+              open(p, "w").write(t)
+              print("adapter.rs patched")
+          PYEOF
+          python3 /tmp/apply_fix.py
+          cp -r src /tmp/src.base
+          cat > /tmp/apply_fsfix.py <<'PYEOF2'
+          import glob, re, sys
+          files = sorted(glob.glob("src/**/*.rs", recursive=True))
+          total = 0
+          edits = {}
+          for f in files:
+              if f.endswith("fsfix.rs"):
+                  continue
+              t = open(f).read()
+              t, k1 = re.subn(r"(?<![\w:])(?:std::)?fs::read_to_string\(", "crate::fsfix::read_to_string(", t)
+              t, k2 = re.subn(r"(?<![\w:])(?:std::)?fs::read\(", "crate::fsfix::read(", t)
+              if k1 + k2:
+                  edits[f] = t
+                  total += k1 + k2
+          roots = [f for f in files if re.search(r"^\s*(pub\s+)?mod\s+adapter\s*;", open(f).read(), re.M)]
+          if total == 0 or not roots:
+              print("FSFIX NOT APPLIED: read sites=%d roots=%s" % (total, roots))
+              sys.exit(0)
+          for f, t in edits.items():
+              open(f, "w").write(t)
+          for f in roots:
+              t = open(f).read()
+              t = re.sub(r"^(\s*)((?:pub\s+)?mod\s+adapter\s*;)", r"\1mod fsfix;\n\1\2", t, count=1, flags=re.M)
+              open(f, "w").write(t)
+          open("src/fsfix.rs", "w").write("""//! Charge-pump compat shim for the OPlus classifier. On this kernel the pump
+          //! reports 0 A on usb/bbc current_now and quick_charge_type 1 while it really
+          //! carries PD power. Only reads of those nodes are touched, only while a charger
+          //! is online:
+          //!   below 9 V                              -> plain charging, no fast indicator
+          //!   >= 9 V, battery current < 2000 mA      -> untouched (plain fast charging)
+          //!   >= 9 V, battery current >= 2000 mA     -> VOOC
+          //! The battery current is bms/current_now; the peak of the first 10 s of the
+          //! session decides and stays latched until unplug.
+          use std::{
+              fs, io,
+              path::Path,
+              sync::Mutex,
+              time::{Duration, Instant},
+          };
+          
+          const ONLINE: &str = "/sys/class/power_supply/usb/online";
+          const VOLT_USB: &str = "/sys/class/power_supply/usb/voltage_now";
+          const VOLT_BBC: &str = "/sys/class/power_supply/bbc/voltage_now";
+          const BMS_I: &str = "/sys/class/power_supply/bms/current_now";
+          const STATUS: &str = "/sys/class/power_supply/bms/status";
+          const CP: &str = "/sys/class/qcom-battery/cp_bus_current";
+          const APDO: &str = "/sys/class/qcom-battery/apdo_max";
+          
+          #[derive(Clone, Copy)]
+          enum Mode {
+              Real,
+              Plain,
+              Vooc,
+          }
+          
+          struct St {
+              t0: Option<Instant>,
+              max_ma: i64,
+              low_since: Option<Instant>,
+              v_ok: bool,
+          }
+          
+          static ST: Mutex<St> = Mutex::new(St {
+              t0: None,
+              max_ma: 0,
+              low_since: None,
+              v_ok: false,
+          });
+          
+          fn raw(path: &str) -> Option<i64> {
+              fs::read_to_string(path).ok()?.trim().parse::<i64>().ok()
+          }
+          
+          fn txt(path: &str) -> String {
+              fs::read_to_string(path).unwrap_or_default()
+          }
+          
+          /// (mode, usb mV)
+          fn decide() -> (Mode, i64) {
+              let mut st = ST.lock().unwrap_or_else(|e| e.into_inner());
+              let now = Instant::now();
+              if raw(ONLINE).unwrap_or(0) != 1 {
+                  *st = St {
+                      t0: None,
+                      max_ma: 0,
+                      low_since: None,
+                      v_ok: false,
+                  };
+                  return (Mode::Real, 0);
+              }
+              let (a, b) = (raw(VOLT_USB).unwrap_or(0), raw(VOLT_BBC).unwrap_or(0));
+              let mv = match (a > 0, b > 0) {
+                  (true, true) => a.min(b),
+                  (true, false) => a,
+                  (false, true) => b,
+                  _ => 0,
+              };
+              if mv == 0 {
+                  return (Mode::Real, 0);
+              }
+              if mv >= 9000 {
+                  st.v_ok = true;
+                  st.low_since = None;
+              } else {
+                  let since = *st.low_since.get_or_insert(now);
+                  if !st.v_ok || now.duration_since(since) >= Duration::from_secs(3) {
+                      st.v_ok = false;
+                      st.t0 = None;
+                      st.max_ma = 0;
+                  }
+              }
+              if !st.v_ok {
+                  return (Mode::Plain, mv);
+              }
+              let ma = (raw(BMS_I).unwrap_or(0) / 1000).max(0);
+              if st.t0.is_none() {
+                  if ma < 500 || txt(STATUS).trim() != "Charging" {
+                      return (Mode::Real, mv);
+                  }
+                  st.t0 = Some(now);
+                  st.max_ma = 0;
+              }
+              if let Some(t0) = st.t0 {
+                  if now.duration_since(t0) < Duration::from_secs(10) {
+                      st.max_ma = st.max_ma.max(ma);
+                  }
+              }
+              if st.max_ma >= 2000 {
+                  (Mode::Vooc, mv)
+              } else {
+                  (Mode::Real, mv)
+              }
+          }
+          
+          fn shim(p: &Path) -> Option<String> {
+              let s = p.to_str()?;
+              let cur = s.ends_with("power_supply/usb/current_now") || s.ends_with("power_supply/bbc/current_now");
+              if !cur && !s.ends_with("quick_charge_type") {
+                  return None;
+              }
+              let (mode, mv) = decide();
+              let v = match (mode, cur) {
+                  (Mode::Real, _) => return None,
+                  (Mode::Plain, true) => raw(s).unwrap_or(0).clamp(0, 500),
+                  (Mode::Plain, false) => 0,
+                  (Mode::Vooc, true) => {
+                      let cap = if mv >= 3000 { raw(APDO).unwrap_or(0) * 1_000_000 / mv } else { 0 };
+                      raw(s).unwrap_or(0).max(raw(CP).unwrap_or(0)).max(cap)
+                  }
+                  (Mode::Vooc, false) => 3,
+              };
+              Some(format!("{}\\n", v))
+          }
+          
+          #[allow(dead_code)]
+          pub fn read_to_string<P: AsRef<Path>>(p: P) -> io::Result<String> {
+              if let Some(v) = shim(p.as_ref()) {
+                  return Ok(v);
+              }
+              fs::read_to_string(p)
+          }
+          
+          #[allow(dead_code)]
+          pub fn read<P: AsRef<Path>>(p: P) -> io::Result<Vec<u8>> {
+              if let Some(v) = shim(p.as_ref()) {
+                  return Ok(v.into_bytes());
+              }
+              fs::read(p)
+          }
+          """)
+          open("/tmp/fsfix_applied", "w").write(str(total))
+          print("fsfix applied: %d read sites, roots %s" % (total, roots))
+          PYEOF2
+          python3 /tmp/apply_fsfix.py
+          cp -r src /tmp/src.good
+          cat > /tmp/fsfix_fast.rs <<'RSEOF'
+          //! Charge-pump compat shim for the OPlus classifier. On this kernel the pump
+          //! reports 0 A on usb/bbc current_now and quick_charge_type 1 while it really
+          //! carries PD power. Only reads of those nodes are touched, only while a charger
+          //! is online:
+          //!   below 9 V                           -> plain charging, no fast indicator
+          //!   >= 9 V, battery current < 2000 mA   -> FAST: two bolts, no decimal
+          //!   >= 9 V, battery current >= 2000 mA  -> VOOC: with decimal
+          //! The battery current is bms/current_now; the peak of the first 10 s of the
+          //! session decides and stays latched until unplug.
+          use std::{
+              fs, io,
+              path::Path,
+              sync::Mutex,
+              time::{Duration, Instant},
+          };
+
+          const ONLINE: &str = "/sys/class/power_supply/usb/online";
+          const VOLT_USB: &str = "/sys/class/power_supply/usb/voltage_now";
+          const VOLT_BBC: &str = "/sys/class/power_supply/bbc/voltage_now";
+          const BMS_I: &str = "/sys/class/power_supply/bms/current_now";
+          const STATUS: &str = "/sys/class/power_supply/bms/status";
+          const CP: &str = "/sys/class/qcom-battery/cp_bus_current";
+          const APDO: &str = "/sys/class/qcom-battery/apdo_max";
+
+          /// Adapter power shown to the classifier in FAST mode (inside its 2-bolt band).
+          const FAST_UW: i64 = 18_000_000;
+          /// One decision is reused this long, so a HAL refresh sees a single mode.
+          const CACHE: Duration = Duration::from_millis(120);
+
+          #[derive(Clone, Copy, PartialEq)]
+          enum Mode {
+              Real,
+              Plain,
+              Fast,
+              Vooc,
+          }
+
+          struct St {
+              t0: Option<Instant>,
+              max_ma: i64,
+              low_since: Option<Instant>,
+              v_ok: bool,
+              c_at: Option<Instant>,
+              c_mode: Mode,
+              c_mv: i64,
+          }
+
+          impl St {
+              const fn new() -> St {
+                  St {
+                      t0: None,
+                      max_ma: 0,
+                      low_since: None,
+                      v_ok: false,
+                      c_at: None,
+                      c_mode: Mode::Real,
+                      c_mv: 0,
+                  }
+              }
+          }
+
+          static ST: Mutex<St> = Mutex::new(St::new());
+
+          /// FAST-mode tuning, best first: 3 = quick_charge_type 2 + 18 W, 2 = quick_charge_type 2,
+          /// 1 = 18 W only, 0 = untouched. Starts at 3. If the classifier still answers
+          /// "tech 3" while FAST, drop one step; "tech 2" locks the step.
+          struct Tune {
+              step: u8,
+              locked: bool,
+              since: Option<Instant>,
+          }
+
+          static TUNE: Mutex<Tune> = Mutex::new(Tune {
+              step: 3,
+              locked: false,
+              since: None,
+          });
+
+          fn raw(path: &str) -> Option<i64> {
+              fs::read_to_string(path).ok()?.trim().parse::<i64>().ok()
+          }
+
+          fn txt(path: &str) -> String {
+              fs::read_to_string(path).unwrap_or_default()
+          }
+
+          fn tune_step() -> u8 {
+              TUNE.lock().unwrap_or_else(|e| e.into_inner()).step
+          }
+
+          fn compute(st: &mut St, now: Instant) -> (Mode, i64) {
+              if raw(ONLINE).unwrap_or(0) != 1 {
+                  *st = St::new();
+                  return (Mode::Real, 0);
+              }
+              let (a, b) = (raw(VOLT_USB).unwrap_or(0), raw(VOLT_BBC).unwrap_or(0));
+              let mv = match (a > 0, b > 0) {
+                  (true, true) => a.min(b),
+                  (true, false) => a,
+                  (false, true) => b,
+                  _ => 0,
+              };
+              if mv == 0 {
+                  return (Mode::Real, 0);
+              }
+              if mv >= 9000 {
+                  st.v_ok = true;
+                  st.low_since = None;
+              } else {
+                  let since = *st.low_since.get_or_insert(now);
+                  if !st.v_ok || now.duration_since(since) >= Duration::from_secs(3) {
+                      st.v_ok = false;
+                      st.t0 = None;
+                      st.max_ma = 0;
+                  }
+              }
+              if !st.v_ok {
+                  return (Mode::Plain, mv);
+              }
+              let ma = (raw(BMS_I).unwrap_or(0) / 1000).max(0);
+              if st.t0.is_none() {
+                  if ma < 500 || txt(STATUS).trim() != "Charging" {
+                      return (Mode::Real, mv);
+                  }
+                  st.t0 = Some(now);
+                  st.max_ma = 0;
+              }
+              if let Some(t0) = st.t0 {
+                  if now.duration_since(t0) < Duration::from_secs(10) {
+                      st.max_ma = st.max_ma.max(ma);
+                  }
+              }
+              if st.max_ma >= 2000 {
+                  (Mode::Vooc, mv)
+              } else {
+                  (Mode::Fast, mv)
+              }
+          }
+
+          /// (mode, usb mV)
+          fn decide() -> (Mode, i64) {
+              let mut st = ST.lock().unwrap_or_else(|e| e.into_inner());
+              let now = Instant::now();
+              if let Some(at) = st.c_at {
+                  if now.duration_since(at) < CACHE {
+                      return (st.c_mode, st.c_mv);
+                  }
+              }
+              let (mode, mv) = compute(&mut st, now);
+              st.c_at = Some(now);
+              st.c_mode = mode;
+              st.c_mv = mv;
+              let mut tu = TUNE.lock().unwrap_or_else(|e| e.into_inner());
+              if mode != Mode::Fast {
+                  tu.since = None;
+              } else if tu.since.is_none() {
+                  tu.since = Some(now);
+              }
+              (mode, mv)
+          }
+
+          fn shim(p: &Path) -> Option<String> {
+              let s = p.to_str()?;
+              let cur = s.ends_with("power_supply/usb/current_now") || s.ends_with("power_supply/bbc/current_now");
+              if !cur && !s.ends_with("quick_charge_type") {
+                  return None;
+              }
+              let (mode, mv) = decide();
+              let v = match (mode, cur) {
+                  (Mode::Real, _) => return None,
+                  (Mode::Plain, true) => raw(s).unwrap_or(0).clamp(0, 500),
+                  (Mode::Plain, false) => 0,
+                  (Mode::Fast, true) => {
+                      let cap = FAST_UW / mv.max(1);
+                      match tune_step() {
+                          0 => return None,
+                          2 => raw(s).unwrap_or(0).clamp(0, cap),
+                          _ => cap,
+                      }
+                  }
+                  (Mode::Fast, false) => match tune_step() {
+                      0 | 1 => return None,
+                      _ => 2,
+                  },
+                  (Mode::Vooc, true) => {
+                      let cap = if mv >= 3000 { raw(APDO).unwrap_or(0) * 1_000_000 / mv } else { 0 };
+                      raw(s).unwrap_or(0).max(raw(CP).unwrap_or(0)).max(cap)
+                  }
+                  (Mode::Vooc, false) => 3,
+              };
+              Some(format!("{}\n", v))
+          }
+
+          /// Fed by the adapter with the technology level the HAL just classified.
+          #[allow(dead_code)]
+          pub fn observe(tech: i64) {
+              let mut t = TUNE.lock().unwrap_or_else(|e| e.into_inner());
+              let Some(since) = t.since else { return };
+              if t.locked || since.elapsed() < Duration::from_millis(1500) {
+                  return;
+              }
+              if tech == 2 {
+                  t.locked = true;
+                  tracing::info!("fc-tune: locked at step {}", t.step);
+              } else if tech >= 3 && t.step > 0 {
+                  t.step -= 1;
+                  t.since = Some(Instant::now());
+                  tracing::info!("fc-tune: tech {} in FAST, step -> {}", tech, t.step);
+              }
+          }
+
+          #[allow(dead_code)]
+          pub fn read_to_string<P: AsRef<Path>>(p: P) -> io::Result<String> {
+              if let Some(v) = shim(p.as_ref()) {
+                  return Ok(v);
+              }
+              fs::read_to_string(p)
+          }
+
+          #[allow(dead_code)]
+          pub fn read<P: AsRef<Path>>(p: P) -> io::Result<Vec<u8>> {
+              if let Some(v) = shim(p.as_ref()) {
+                  return Ok(v.into_bytes());
+              }
+              fs::read(p)
+          }
+          RSEOF
+          cat > /tmp/apply_hook.py <<'PYEOF3'
+          p = "src/adapter.rs"
+          t = open(p).read()
+          a = "fn log_fast_charge_diag(info: &ChargerInfo) {\n"
+          if t.count(a) != 1 or "fsfix::observe" in t:
+              print("HOOK NOT APPLIED")
+              raise SystemExit(1)
+          t = t.replace(a, a + "    crate::fsfix::observe(info.charge_technology as i64);\n")
+          open(p, "w").write(t)
+          print("hook applied")
+          PYEOF3
+          if [ -f /tmp/fsfix_applied ]; then
+            cp /tmp/fsfix_fast.rs src/fsfix.rs
+            cp -r src /tmp/src.nohook
+            touch /tmp/fast_applied
+            if python3 /tmp/apply_hook.py; then touch /tmp/hook_applied; fi
+          fi
+          git diff --stat
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Android NDK r29
+        run: |
+          set -eu
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          TOOLS_BIN="$(find "$SDK/cmdline-tools" -maxdepth 3 -type f -name sdkmanager -print -quit | xargs -r dirname)"
+          [ -n "$TOOLS_BIN" ] || { echo "sdkmanager not found" >&2; exit 1; }
+          PATH="$TOOLS_BIN:$PATH"
+          export PATH
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager --install "ndk;29.0.14206865"
+
+      - name: Build Android ARM64 release
+        run: |
+          set -o pipefail
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          export ANDROID_NDK_HOME="$SDK/ndk/29.0.14206865"
+          build() { ./build.sh release 2>&1 | tee "$1"; }
+          fallback() {
+            echo "::warning::$1 failed to compile, falling back"
+            { echo "== $1 =="; grep -n -A14 '^error' "$2" | head -60; } >> /tmp/patch-error.txt || true
+            rm -rf src && cp -r "$3" src
+          }
+          ok=0
+          if [ -f /tmp/hook_applied ]; then
+            if build /tmp/b1.log; then
+              ok=1; echo "fast level + autotune: APPLIED" > /tmp/patch_status
+            else
+              fallback "fast level + autotune" /tmp/b1.log /tmp/src.nohook
+            fi
+          fi
+          if [ $ok -eq 0 ] && [ -f /tmp/fast_applied ]; then
+            if build /tmp/b2.log; then
+              ok=1; echo "fast level: APPLIED (autotune hook SKIPPED)" > /tmp/patch_status
+            else
+              fallback "fast level" /tmp/b2.log /tmp/src.good
+            fi
+          fi
+          if [ $ok -eq 0 ] && [ -f /tmp/fsfix_applied ]; then
+            if build /tmp/b3.log; then
+              ok=1; echo "previous fsfix only: fast level SKIPPED (see patch-error.txt)" > /tmp/patch_status
+            else
+              fallback "previous fsfix" /tmp/b3.log /tmp/src.base
+            fi
+          fi
+          if [ $ok -eq 0 ]; then
+            build /tmp/b4.log
+            echo "base fix only: fsfix SKIPPED (see patch-error.txt)" > /tmp/patch_status
+          fi
+          cp /tmp/patch_status dist/PATCH_STATUS.txt
+          [ -f /tmp/patch-error.txt ] && cp /tmp/patch-error.txt dist/ || true
+          cat dist/PATCH_STATUS.txt
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: charger-hal-fixed
+          path: |
+            dist/vendor.oplus.hardware.charger-V11-service
+            dist/charger-hal-service.rc
+            dist/charger-hal-service.xml
+            dist/PATCH_STATUS.txt
+            dist/patch-error.txt
