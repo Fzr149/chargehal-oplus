@@ -356,6 +356,41 @@ jobs:
           python3 /tmp/apply_fsfix.py
           git diff --stat
 
+      - name: Dump classifier source (log only)
+        run: |
+          cat > /tmp/dump.py <<'PYEOF4'
+          import glob, re
+          pat = re.compile(r'^\s*(pub(\([a-z]+\))?\s+)?fn\s+(\w*(fast|tech|classif|quick|snapshot)\w*)', re.I)
+          out = []
+          for f in sorted(glob.glob("src/**/*.rs", recursive=True)):
+              if f.endswith("fsfix.rs"):
+                  continue
+              L = open(f).read().split("\n")
+              i = 0
+              while i < len(L):
+                  if "#[cfg(test)]" in L[i]:
+                      break
+                  if pat.match(L[i]) and "diag" not in L[i]:
+                      depth, j, started = 0, i, False
+                      while j < len(L):
+                          depth += L[j].count("{") - L[j].count("}")
+                          started = started or "{" in L[j]
+                          j += 1
+                          if started and depth <= 0:
+                              break
+                      if j - i <= 120:
+                          out.append("// %s:%d" % (f, i + 1))
+                          out += L[i:j]
+                      i = j
+                  else:
+                      i += 1
+          print("\n".join(out[:450]))
+          PYEOF4
+          echo "::group::classifier source"
+          python3 /tmp/dump.py || true
+          grep -rn "charge_technology\|fast_charge_type" src --include=*.rs | grep -v fsfix | head -60 || true
+          echo "::endgroup::"
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -377,20 +412,22 @@ jobs:
 
       - name: Build Android ARM64 release
         run: |
+          set -o pipefail
           SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
           export ANDROID_NDK_HOME="$SDK/ndk/29.0.14206865"
-          if ./build.sh release 2>&1 | tee /tmp/build1.log; then
+          build() { ./build.sh release 2>&1 | tee "$1"; }
+          if [ -f /tmp/fsfix_applied ] && build /tmp/build1.log; then
+            echo "fsfix patch: APPLIED" > /tmp/patch_status
+          else
             if [ -f /tmp/fsfix_applied ]; then
-              echo "fsfix patch: APPLIED" > /tmp/patch_status
+              echo "::warning::build failed with fsfix patch, rebuilding without it"
+              grep -n -A14 '^error' /tmp/build1.log | head -80 > /tmp/patch-error.txt || true
+              rm -rf src && cp -r /tmp/src.base src
+              echo "fsfix patch: SKIPPED (compile error, see patch-error.txt)" > /tmp/patch_status
             else
               echo "fsfix patch: NOT APPLIED (no read sites found)" > /tmp/patch_status
             fi
-          else
-            echo "::warning::build failed with fsfix patch, rebuilding without it"
-            grep -n -A14 '^error' /tmp/build1.log | head -80 > /tmp/patch-error.txt || true
-            rm -rf src && cp -r /tmp/src.base src
-            ./build.sh release
-            echo "fsfix patch: SKIPPED (compile error, see patch-error.txt)" > /tmp/patch_status
+            build /tmp/build2.log
           fi
           cp /tmp/patch_status dist/PATCH_STATUS.txt
           [ -f /tmp/patch-error.txt ] && cp /tmp/patch-error.txt dist/ || true
@@ -406,4 +443,3 @@ jobs:
             dist/charger-hal-service.xml
             dist/PATCH_STATUS.txt
             dist/patch-error.txt
-            
