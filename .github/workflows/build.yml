@@ -364,20 +364,12 @@ jobs:
           done = []
           p = "src/backend/sysfs.rs"
           s = open(p).read()
-          # P1: standard fast charger (qct 1): fast_type stays 1, technology becomes 2 (double bolt, no decimal)
-          m = re.search(r"pub fn classify_charge_technology_values\([^)]*\) -> i32 \{", s)
-          if m:
-              k = s.find("1 => return 1,", m.end())
-              e = s.find("\n}\n", m.end())
-              if 0 <= k < e:
-                  s = s[:k] + "1 => return 2," + s[k + len("1 => return 1,"):]
-                  done.append("P1")
           # P2: plain DCP (5V) is not a fast charger
           a = 'if usb_type.contains("dcp") {\n        return 1;\n    }'
           if s.count(a) == 1:
               s = s.replace(a, 'if usb_type.contains("dcp") {\n        return 0;\n    }')
+              open(p, "w").write(s)
               done.append("P2")
-          open(p, "w").write(s)
           # P3: a 10 W 5V adapter is not "fast charging" by power alone
           p = "src/adapter.rs"
           t = open(p).read()
@@ -385,6 +377,42 @@ jobs:
           if n:
               open(p, "w").write(t)
               done.append("P3")
+          # P4: protocol decides, not battery current: PD (>=9V, charging) -> VOOC, QC/HVDCP -> plain fast
+          p = "src/fsfix.rs"
+          try:
+              f = open(p).read()
+          except OSError:
+              f = ""
+          anchor = "    let ma = (raw(BMS_I).unwrap_or(0) / 1000).max(0);\n"
+          if f.count(anchor) == 1 and "fn ptype" not in f:
+              f = f.replace(anchor, """    match ptype() {
+                  2 => return (Mode::Real, mv),
+                  1 if txt(STATUS).trim() == "Charging" => return (Mode::Vooc, mv),
+                  _ => {}
+              }
+          """ + anchor)
+              f += """
+          const RTYPES: [&str; 2] = [
+              "/sys/class/qcom-battery/real_type",
+              "/sys/class/qcom-battery/usb_real_type",
+          ];
+
+          /// 1 = USB PD, 2 = QC/HVDCP, 0 = anything else
+          fn ptype() -> u8 {
+              for p in RTYPES.iter() {
+                  let s = txt(p).to_lowercase();
+                  if s.contains("pd") {
+                      return 1;
+                  }
+                  if s.contains("hvdcp") || s.contains("qc") {
+                      return 2;
+                  }
+              }
+              0
+          }
+          """
+              open(p, "w").write(f)
+              done.append("P4")
           open("/tmp/tweaks", "w").write(",".join(done))
           if done:
               open("/tmp/tweaks_applied", "w").write("1")
